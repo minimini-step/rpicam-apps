@@ -77,6 +77,13 @@ private:
 	unsigned int max_detections_;
 	float threshold_;
 	std::vector<std::string> classes_;
+	// Inference input dimensions used to normalise absolute bbox coordinates to [0,1].
+	// Networks (e.g. YOLO) that emit pixel-space boxes need this; leave at 0 for models
+	// that already output normalised coordinates (e.g. MobileNet SSD).
+	float bbox_input_width_;
+	float bbox_input_height_;
+	// Swap x/y axes for networks that emit [x,y,x,y] boxes (e.g. YOLO) instead of SSD [y,x,y,x].
+	bool bbox_xy_swap_;
 	bool temporal_filtering_;
 	float tolerance_;
 	float factor_;
@@ -95,6 +102,9 @@ void ObjectDetection::Read(boost::property_tree::ptree const &params)
 	max_detections_ = params.get<unsigned int>("max_detections");
 	threshold_ = params.get<float>("threshold", 0.5f);
 	classes_ = PostProcessingStage::GetJsonArray<std::string>(params, "classes");
+	bbox_input_width_ = params.get<float>("bbox_input_width", 0.0f);
+	bbox_input_height_ = params.get<float>("bbox_input_height", 0.0f);
+	bbox_xy_swap_ = params.get<bool>("bbox_xy_swap", false);
 
 	if (params.find("temporal_filter") != params.not_found())
 	{
@@ -262,9 +272,20 @@ int ObjectDetection::processOutputTensor(std::vector<Detection> &objects, const 
 			continue;
 
 		// Extract bounding box co-ordinates in the inference image co-ordinates and convert to the final ISP output
-		// co-ordinates.
-		std::vector<float> coords { output.bboxes[i].x0, output.bboxes[i].y0, output.bboxes[i].x1 - output.bboxes[i].x0,
-									output.bboxes[i].y1 - output.bboxes[i].y0 };
+		// co-ordinates. ConvertInferenceCoordinates expects normalised [0,1] inputs, so divide pixel-space boxes
+		// by the inference input size when bbox_input_width/height are configured (e.g. YOLO networks).
+		// createObjectDetectionData reads tensors in SSD [y,x,y,x] order; networks that emit [x,y,x,y]
+		// (e.g. YOLO) need bbox_xy_swap to exchange the axes back.
+		const float norm_x = bbox_input_width_ > 0.0f ? bbox_input_width_ : 1.0f;
+		const float norm_y = bbox_input_height_ > 0.0f ? bbox_input_height_ : 1.0f;
+		const float x0 = bbox_xy_swap_ ? output.bboxes[i].y0 : output.bboxes[i].x0;
+		const float y0 = bbox_xy_swap_ ? output.bboxes[i].x0 : output.bboxes[i].y0;
+		const float x1 = bbox_xy_swap_ ? output.bboxes[i].y1 : output.bboxes[i].x1;
+		const float y1 = bbox_xy_swap_ ? output.bboxes[i].x1 : output.bboxes[i].y1;
+		std::vector<float> coords { x0 / norm_x,
+									y0 / norm_y,
+									(x1 - x0) / norm_x,
+									(y1 - y0) / norm_y };
 		const Rectangle obj_scaled = ConvertInferenceCoordinates(coords, scaler_crop);
 
 		objects.emplace_back(class_index, classes_[class_index], output.scores[i], obj_scaled.x, obj_scaled.y,
